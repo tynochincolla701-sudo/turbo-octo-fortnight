@@ -43,21 +43,10 @@ class ECMM(nn.Module):
     def global_strength(self) -> torch.Tensor:
         return self.lambda_global
 
-    def _ensure_shot_distance(self, base_distance: torch.Tensor) -> tuple[torch.Tensor, bool]:
-        if base_distance.ndim == 5:
-            return base_distance, False
-        if base_distance.ndim == 4:
-            return base_distance.unsqueeze(2), True
-        raise ValueError("base_distance must have shape [B,N,K,T,T] or [B,N,T,T]")
-
-    def _ensure_support_assignment(
-        self, support_stage_assignment: torch.Tensor, num_shots: int
-    ) -> torch.Tensor:
-        if support_stage_assignment.ndim == 4:
-            return support_stage_assignment.float()
-        if support_stage_assignment.ndim == 3:
-            return support_stage_assignment.float().unsqueeze(1).expand(-1, num_shots, -1, -1)
-        raise ValueError("support_stage_assignment must be [N,K,T,S] or [N,T,S]")
+    def _ensure_shot_distance(self, base_distance: torch.Tensor) -> torch.Tensor:
+        if base_distance.ndim != 5:
+            raise ValueError("base_distance must have shape [B,N,K,T,T]")
+        return base_distance
 
     def _compatibility(
         self,
@@ -67,9 +56,9 @@ class ECMM(nn.Module):
         query_stage_assignment: torch.Tensor,
     ) -> torch.Tensor:
         bsz, num_classes, num_shots, q_time, s_time = base_distance.shape
-        support_assignment = self._ensure_support_assignment(
-            support_stage_assignment, num_shots
-        )
+        if support_stage_assignment.ndim != 4:
+            raise ValueError("support_stage_assignment must have shape [N,K,T,S]")
+        support_assignment = support_stage_assignment.float()
         query_assignment = query_stage_assignment.float()
         if query_assignment.shape != (bsz, num_classes, q_time, self.num_stages):
             raise ValueError("query_stage_assignment has an incompatible shape")
@@ -106,16 +95,14 @@ class ECMM(nn.Module):
         del stage_text_features, semantic_summary
         if support_stage_assignment is None or query_stage_assignment is None:
             raise ValueError("support/query stage assignments are required")
-        shot_distance, squeezed = self._ensure_shot_distance(base_distance)
+        shot_distance = self._ensure_shot_distance(base_distance)
         compatibility = self._compatibility(
             shot_distance, stage_weights, support_stage_assignment, query_stage_assignment
         )
         penalty = self._normalized_mismatch_penalty(compatibility)
 
         query_real_confidence = query_stage_assignment.float().sum(dim=-1).mean(dim=-1)
-        support_assignment = self._ensure_support_assignment(
-            support_stage_assignment, shot_distance.shape[2]
-        )
+        support_assignment = support_stage_assignment.float()
         support_real_confidence = support_assignment.float().sum(dim=-1).mean(dim=-1)
         if stage_certainty is None:
             stage_certainty = stage_weights.new_ones(stage_weights.shape[0])
@@ -132,16 +119,10 @@ class ECMM(nn.Module):
         if not torch.isfinite(modulated).all():
             raise FloatingPointError("EC-MM produced non-finite distances")
 
-        if squeezed:
-            modulated_out = modulated.squeeze(2).to(dtype=base_distance.dtype)
-            compatibility_out = compatibility.squeeze(2)
-            penalty_out = penalty.squeeze(2)
-            strength_out = modulation_strength.squeeze(2)
-        else:
-            modulated_out = modulated.to(dtype=base_distance.dtype)
-            compatibility_out = compatibility
-            penalty_out = penalty
-            strength_out = modulation_strength
+        modulated_out = modulated.to(dtype=base_distance.dtype)
+        compatibility_out = compatibility
+        penalty_out = penalty
+        strength_out = modulation_strength
 
         diagnostics = {
             "global_strength": self.lambda_global.detach(),
@@ -151,6 +132,10 @@ class ECMM(nn.Module):
             "compatibility_std": compatibility.detach().std(unbiased=False),
             "modulation_strength_mean": modulation_strength.detach().mean(),
             "distance_delta_mean": (modulated.float() - shot_distance.float()).detach().mean(),
+            "base_distance_min": shot_distance.detach().min(),
+            "base_distance_max": shot_distance.detach().max(),
+            "modulated_distance_min": modulated.detach().min(),
+            "modulated_distance_max": modulated.detach().max(),
         }
         return {
             "base_distance": base_distance,

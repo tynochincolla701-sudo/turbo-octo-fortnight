@@ -12,7 +12,7 @@ TRAIN:
   USE_CLASSIFICATION: false
   FREEZE_ALL_PARAMS: false
   FREEZE_CLIP_VISUAL: true
-  BYPASS_CONTEXT2: true
+  BYPASS_CONTEXT2: false
   LOG_TRAINABLE_PARAMS: true
   PEFT_TRAINABLE_KEYWORDS:
     - ec_sase
@@ -21,7 +21,10 @@ TRAIN:
   TAM_ENABLE: false
   EC_SASE_ENABLE: true
   ECMM_ENABLE: true
-  EC_SATM_MODE: matching_only
+  SHOTWISE_OTAM_ENABLE: true
+  MERGE_BEFORE: false
+  EC_SATM_MODE: full
+  EC_SASE_USE_STABILITY: true
   EC_SASE_DATASET: hmdb51
   EC_SASE_CORPUS: tmp/clipfsar_remote_edit/corpus/normalized/hmdb51_ordered_stages.yml
   EC_SASE_NUM_STAGES: 3

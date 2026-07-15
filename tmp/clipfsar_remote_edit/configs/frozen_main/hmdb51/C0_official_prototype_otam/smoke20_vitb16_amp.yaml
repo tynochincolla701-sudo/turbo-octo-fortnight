@@ -1,0 +1,37 @@
+_BASE: configs/projects/CLIPFSAR/hmdb51/CLIPFSAR_HMDB51_1shot_v1.yaml
+
+TRAIN:
+  ENABLE: true
+  NUM_SAMPLES: 20
+  NUM_TRAIN_TASKS: 20
+  NUM_TEST_TASKS: 20
+  BATCH_SIZE: 1
+  BATCH_SIZE_PER_TASK: 1
+  AUTO_RESUME: false
+  AMP: true
+  USE_CLASSIFICATION: false
+  FREEZE_CLIP_VISUAL: true
+  BYPASS_CONTEXT2: false
+  SASE_ENABLE: false
+  TAM_ENABLE: false
+  EC_SASE_ENABLE: false
+  ECMM_ENABLE: false
+  SHOTWISE_OTAM_ENABLE: false
+  MERGE_BEFORE: false
+  EC_SATM_MODE: analysis_only
+  LOG_FILE: smoke20.log
+
+TEST:
+  ENABLE: false
+  BATCH_SIZE: 1
+
+DATA:
+  DATA_ROOT_DIR: datasets/hmdb51
+  ANNO_DIR: configs/projects/CLIPFSAR/hmdb51/
+
+VIDEO:
+  HEAD:
+    BACKBONE_NAME: "ViT-B/16"
+
+NUM_GPUS: 1
+OUTPUT_DIR: outputs/frozen_main/hmdb51/C0_official_prototype_otam/smoke20_vitb16_amp

@@ -7,10 +7,34 @@ OTAM function and average the resulting shot distances over K.
 
 from __future__ import annotations
 
-from typing import Callable, Dict
+from typing import Callable, Dict, Optional
 
 import torch
 import torch.nn.functional as F
+
+
+VALID_EC_SATM_MODES = {"analysis_only", "semantic_only", "matching_only", "full"}
+
+
+def select_ec_satm_logits(
+    mode: str,
+    base_otam_logits: torch.Tensor,
+    modulated_visual_logits: Optional[torch.Tensor] = None,
+    semantic_logits: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Define the corrected inference meaning of every EC-SATM mode."""
+    mode = str(mode).lower()
+    if mode not in VALID_EC_SATM_MODES:
+        raise ValueError(f"Unsupported EC_SATM_MODE: {mode}")
+    if mode == "semantic_only":
+        if semantic_logits is None:
+            raise ValueError("semantic_only requires semantic_logits")
+        return semantic_logits
+    if mode in {"matching_only", "full"}:
+        if modulated_visual_logits is None:
+            raise ValueError(f"{mode} requires modulated_visual_logits")
+        return modulated_visual_logits
+    return base_otam_logits
 
 
 def shotwise_frame_distance(

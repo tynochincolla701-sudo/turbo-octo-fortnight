@@ -24,6 +24,11 @@ from models.base.ec_mm import ECMM
 from models.base.ec_sase import ECSASE
 from models.base.stage_corpus import StageTextBank, build_stage_text_bank
 from models.base.feature_views import FeatureViews, make_feature_views
+from models.base.shotwise_otam import (
+    select_ec_satm_logits,
+    shotwise_bidirectional_otam,
+    shotwise_frame_distance,
+)
 # from collections import OrderedDict
 from typing import Tuple, Union
 import gzip
@@ -3205,9 +3210,15 @@ class CNN_OTAM_CLIPFSAR(CNN_FSHead):
 
         self.use_ec_sase = bool(getattr(self.args.TRAIN, "EC_SASE_ENABLE", False))
         self.use_ecmm = bool(getattr(self.args.TRAIN, "ECMM_ENABLE", False))
+        self.shotwise_otam_enable = bool(
+            getattr(self.args.TRAIN, "SHOTWISE_OTAM_ENABLE", False)
+        )
         self.ec_satm_mode = str(getattr(self.args.TRAIN, "EC_SATM_MODE", "semantic_only")).lower()
-        if self.ec_satm_mode not in {"semantic_only", "matching_only", "full"}:
-            raise ValueError("EC_SATM_MODE must be semantic_only, matching_only, or full")
+        valid_ec_modes = {"analysis_only", "semantic_only", "matching_only", "full"}
+        if self.ec_satm_mode not in valid_ec_modes:
+            raise ValueError(
+                "EC_SATM_MODE must be analysis_only, semantic_only, matching_only, or full"
+            )
         if self.use_ec_sase and self.use_sase:
             raise ValueError("EC_SASE_ENABLE and legacy SASE_ENABLE cannot be enabled together")
         if self.use_ecmm and self.use_tam:
@@ -3216,6 +3227,19 @@ class CNN_OTAM_CLIPFSAR(CNN_FSHead):
             raise ValueError("ECMM_ENABLE requires EC_SASE_ENABLE")
         if self.ec_satm_mode in {"matching_only", "full"} and not self.use_ecmm:
             raise ValueError("EC_SATM_MODE matching_only/full requires ECMM_ENABLE")
+        if self.ec_satm_mode == "semantic_only" and not self.use_ec_sase:
+            raise ValueError("EC_SATM_MODE semantic_only requires EC_SASE_ENABLE")
+        if self.shotwise_otam_enable and bool(
+            getattr(self.args.TRAIN, "MERGE_BEFORE", False)
+        ):
+            raise ValueError(
+                "TRAIN.SHOTWISE_OTAM_ENABLE=true is incompatible with MERGE_BEFORE=true; "
+                "support shots must remain independent until OTAM aggregation."
+            )
+        if self.use_ec_sase and not self.shotwise_otam_enable:
+            raise ValueError(
+                "Corrected EC-SASE/EC-MM integration requires TRAIN.SHOTWISE_OTAM_ENABLE=true"
+            )
         if self.use_ec_sase and (
             bool(getattr(self.args.TRAIN, "EVAL_TEXT", False))
             or bool(getattr(self.args.TRAIN, "COMBINE", False))
@@ -3304,6 +3328,9 @@ class CNN_OTAM_CLIPFSAR(CNN_FSHead):
                     getattr(self.args.TRAIN, "EC_SASE_ALPHA_RAW_INIT", -3.0)
                 ),
                 semantic_scale=float(getattr(self.args.TRAIN, "EC_SASE_SEMANTIC_SCALE", 8.0)),
+                use_stability=bool(
+                    getattr(self.args.TRAIN, "EC_SASE_USE_STABILITY", True)
+                ),
                 fusion_raw_init=float(
                     getattr(self.args.TRAIN, "EC_SASE_FUSION_RAW_INIT", -4.0)
                 ),
@@ -3598,7 +3625,7 @@ class CNN_OTAM_CLIPFSAR(CNN_FSHead):
 
         ec_sase_output = self.ec_sase(
             support_raw_view1=ec_support_features if ec_support_features is not None else support_features,
-            support_raw_view2=ec_support_features_v2 if ec_support_features_v2 is not None else ec_support_features,
+            support_raw_view2=ec_support_features_v2,
             query_raw=ec_target_features if ec_target_features is not None else target_features,
             episode_class_ids=episode_class_ids,
         )
@@ -3611,7 +3638,7 @@ class CNN_OTAM_CLIPFSAR(CNN_FSHead):
                 stage_weights=ec_sase_output["stage_weights"],
                 stage_text_features=ec_sase_output["stage_text_features"],
                 semantic_summary=ec_sase_output["semantic_summary"],
-                support_stage_assignment=ec_sase_output["support_stage_assignment"],
+                support_stage_assignment=ec_sase_output["support_stage_assignment_by_shot"],
                 query_stage_assignment=ec_sase_output["query_stage_assignment"],
                 stage_certainty=ec_sase_output["stage_certainty"],
             )
@@ -3632,6 +3659,8 @@ class CNN_OTAM_CLIPFSAR(CNN_FSHead):
         if not self.use_ec_sase or ec_sase_output is None:
             return visual_logits, None
         semantic_logits = ec_sase_output["semantic_logits"].to(dtype=visual_logits.dtype)
+        if self.ec_satm_mode == "semantic_only":
+            return semantic_logits, semantic_logits
         return visual_logits, semantic_logits
 
     def _assert_ec_satm_return_finite(self, output):
@@ -3703,6 +3732,179 @@ class CNN_OTAM_CLIPFSAR(CNN_FSHead):
 
         return support_features, target_features, support_features_text
 
+    @staticmethod
+    def _support_view_fallback_rate(metadata):
+        """Return a scalar rate without logging per-video metadata."""
+        flags = []
+
+        def visit(value):
+            if isinstance(value, dict):
+                if "fallback_spatial" in value:
+                    flags.append(bool(value["fallback_spatial"]))
+                for child in value.values():
+                    visit(child)
+            elif isinstance(value, (list, tuple)):
+                for child in value:
+                    visit(child)
+
+        visit(metadata)
+        return float(sum(flags)) / float(len(flags)) if flags else 0.0
+
+    def _shotwise_main_logits(self, base_logits, modulated_logits, semantic_logits):
+        return select_ec_satm_logits(
+            self.ec_satm_mode,
+            base_otam_logits=base_logits,
+            modulated_visual_logits=modulated_logits,
+            semantic_logits=semantic_logits,
+        )
+
+    def _forward_shotwise_ec_satm(
+        self,
+        inputs,
+        support_images,
+        support_images_view2,
+        support_labels,
+        target_images,
+        support_real_class,
+    ):
+        """Corrected per-shot matching path; never averages support before OTAM."""
+        feature_views = self.build_feature_views(support_images, target_images)
+        support_raw = feature_views.support_raw
+        query_raw = feature_views.query_raw
+        unique_labels = torch.unique(support_labels)
+        episode_class_ids = self._episode_real_class_ids(
+            support_labels, support_real_class, unique_labels
+        )
+
+        # Official CLIP-FSAR matching stream: inject the matching class text
+        # into every support shot independently, then run context2.  Raw
+        # tensors above remain untouched and are the only EC-SASE inputs.
+        text_bank = self.text_features_train if self.training else self.text_features_test
+        context_support = self.mid_layer(
+            text_bank[support_real_class.long()].unsqueeze(1)
+        )
+        support_matching_flat = self._apply_context2(
+            torch.cat([feature_views.support_matching, context_support], dim=1)
+        )[:, : self.args.DATA.NUM_INPUT_FRAMES, :]
+        query_matching = self._apply_context2(feature_views.query_matching)
+        support_matching = self._group_support_by_class(
+            support_matching_flat, support_labels, unique_labels
+        )
+        support_raw_by_shot = self._group_support_by_class(
+            support_raw, support_labels, unique_labels
+        )
+
+        support_raw_view2 = None
+        if support_images_view2 is not None:
+            support_raw_view2 = self._group_support_by_class(
+                self._encode_video_raw_features(support_images_view2),
+                support_labels,
+                unique_labels,
+            )
+
+        base_distance = shotwise_frame_distance(query_matching, support_matching)
+        base_otam = shotwise_bidirectional_otam(base_distance, OTAM_cum_dist_v2)
+        base_otam_logits = base_otam["logits"]
+        ec_sase_output = None
+        ec_mm_output = None
+        semantic_logits = None
+        modulated_distance = base_distance
+        modulated_otam = base_otam
+
+        if self.use_ec_sase:
+            ec_sase_output = self.ec_sase(
+                support_raw_view1=support_raw_by_shot,
+                support_raw_view2=support_raw_view2,
+                query_raw=query_raw,
+                episode_class_ids=episode_class_ids,
+            )
+            semantic_logits = ec_sase_output["semantic_logits"].to(
+                dtype=base_otam_logits.dtype
+            )
+            if self.use_ecmm:
+                ec_mm_output = self.ec_mm(
+                    query_features=query_matching,
+                    support_proto=support_matching,
+                    base_distance=base_distance,
+                    stage_weights=ec_sase_output["stage_weights"],
+                    support_stage_assignment=ec_sase_output[
+                        "support_stage_assignment_by_shot"
+                    ],
+                    query_stage_assignment=ec_sase_output["query_stage_assignment"],
+                    stage_certainty=ec_sase_output["stage_certainty"],
+                )
+                modulated_distance = ec_mm_output["modulated_distance"]
+                modulated_otam = shotwise_bidirectional_otam(
+                    modulated_distance, OTAM_cum_dist_v2
+                )
+
+        modulated_visual_logits = modulated_otam["logits"]
+        logits = self._shotwise_main_logits(
+            base_otam_logits, modulated_visual_logits if self.use_ecmm else None, semantic_logits
+        )
+        output = {
+            "logits": logits,
+            "visual_logits": modulated_visual_logits,
+            "base_visual_logits": base_otam_logits,
+            "base_otam_logits": base_otam_logits,
+            "modulated_visual_logits": modulated_visual_logits,
+            "semantic_logits": semantic_logits,
+            "ec_sase_logits": semantic_logits,
+            "base_distance": base_distance,
+            "modulated_distance": modulated_distance,
+            "base_shot_distance": base_otam["shot_distance"],
+            "modulated_shot_distance": modulated_otam["shot_distance"],
+            "ec_satm_mode": self.ec_satm_mode,
+            "class_logits": None,
+        }
+        if ec_sase_output is not None:
+            output.update(
+                {
+                    "stage_weights": ec_sase_output["stage_weights"],
+                    "stage_certainty": ec_sase_output["stage_certainty"],
+                    "stage_evidence": ec_sase_output["stage_evidence"],
+                    "stability": ec_sase_output["stability"],
+                    "coverage": ec_sase_output["coverage"],
+                    "confidence": ec_sase_output["confidence"],
+                    "discriminativeness": ec_sase_output["discriminativeness"],
+                    "support_assignment_v1": ec_sase_output["support_assignment_v1"],
+                    "support_assignment_v2": ec_sase_output["support_assignment_v2"],
+                    "query_assignment": ec_sase_output["query_assignment"],
+                    "ec_sase_auxiliary_losses": ec_sase_output["auxiliary_losses"],
+                }
+            )
+        if ec_mm_output is not None:
+            output.update(
+                {
+                    "stage_compatibility": ec_mm_output["stage_compatibility"],
+                    "mismatch_penalty": ec_mm_output["mismatch_penalty"],
+                    "modulation_strength": ec_mm_output["modulation_strength"],
+                    "ec_mm_auxiliary_losses": ec_mm_output["auxiliary_losses"],
+                }
+            )
+        else:
+            output.update(
+                {
+                    "stage_compatibility": torch.zeros_like(base_distance),
+                    "mismatch_penalty": torch.zeros_like(base_distance),
+                    "modulation_strength": torch.zeros_like(base_distance[..., :1, :1]),
+                }
+            )
+        fallback_rate = self._support_view_fallback_rate(
+            inputs.get("support_view_metadata", [])
+        )
+        output["support_view_fallback_rate"] = base_distance.new_tensor(fallback_rate)
+        output["diagnostics"] = {
+            "ec_sase": ec_sase_output["diagnostics"] if ec_sase_output else {},
+            "ec_mm": ec_mm_output["diagnostics"] if ec_mm_output else {},
+            "support_view_fallback_rate": fallback_rate,
+            "semantic_aux_weight": float(
+                getattr(self.args.TRAIN, "EC_SASE_SEMANTIC_AUX_WEIGHT", 0.0)
+            ),
+        }
+        self._assert_ec_satm_return_finite(output)
+        return output
+
     def forward(self, inputs):
         support_images = inputs['support_set_view1'] if 'support_set_view1' in inputs else inputs['support_set']
         support_images_view2 = inputs.get('support_set_view2', None)
@@ -3716,6 +3918,16 @@ class CNN_OTAM_CLIPFSAR(CNN_FSHead):
         ec_support_features = None
         ec_support_features_v2 = None
         ec_target_features = None
+
+        if self.shotwise_otam_enable:
+            return self._forward_shotwise_ec_satm(
+                inputs,
+                support_images,
+                support_images_view2,
+                support_labels,
+                target_images,
+                support_real_class,
+            )
         
         # set_trace()
         if self.training:
@@ -4028,8 +4240,12 @@ class CNN_OTAM_CLIPFSAR(CNN_FSHead):
     def loss(self, task_dict, model_dict):
         loss = F.cross_entropy(model_dict["logits"], task_dict["target_labels"].long())
         aux_weight = float(getattr(self.args.TRAIN, "EC_SASE_SEMANTIC_AUX_WEIGHT", 0.0))
-        if aux_weight > 0.0 and "ec_sase_logits" in model_dict:
+        if (
+            self.ec_satm_mode == "full"
+            and aux_weight > 0.0
+            and model_dict.get("semantic_logits") is not None
+        ):
             loss = loss + aux_weight * F.cross_entropy(
-                model_dict["ec_sase_logits"], task_dict["target_labels"].long()
+                model_dict["semantic_logits"], task_dict["target_labels"].long()
             )
         return loss

@@ -1,109 +1,87 @@
-# Code State: TS-FSAR Baseline with CLIP-FSAR EC-SASE/EC-MM Patch
+# Code State: TS-FSAR Root with CLIP-FSAR EC-SASE/EC-MM Integration Patch
 
-Commit snapshot date: 2026-07-15.
+State date: 2026-07-15.
 
-## Project and research goal
+## Scope
 
-This workspace studies few-shot action recognition with CLIP-based visual and text representations. The checked-in root project is the TS-FSAR research baseline, whose implementation is built on CLIP-FSAR. The current corrected EC-SASE/EC-MM work is preserved as an integration patch under `tmp/clipfsar_remote_edit/`; it targets the upstream CLIP-FSAR repository rather than the root TS-FSAR runtime.
+The repository root remains the TS-FSAR project. Its runtime entry is `python main.py --cfg <config>`, with model code under `trainers/` and root dataset code under `datasets/`.
 
-The active EC-SASE/EC-MM goal is support-calibrated ordered-stage semantic evidence followed by additive, uncertainty-aware modulation of frame distances before the unchanged bidirectional OTAM dynamic program.
+The corrected EC-SASE/EC-MM implementation is an integration patch for an upstream CLIP-FSAR checkout and lives under `tmp/clipfsar_remote_edit/`. It does not replace the root TS-FSAR algorithm path.
 
-## Entry points
+## Corrected CLIP-FSAR path
 
-### Root TS-FSAR baseline
+`tmp/clipfsar_remote_edit/models/base/few_shot.server_current.py` now has an explicit corrected path selected by `TRAIN.SHOTWISE_OTAM_ENABLE=true`:
 
-- Training, validation and testing entry: `python main.py --cfg <config.yaml>`.
-- Dataset launch scripts: `scripts/<dataset>/metatrain_*.sh` and `scripts/<dataset>/metatest_*.sh`.
-- Main model construction: `trainers/model.py`.
-- Few-shot task wrapper and losses: `trainers/ts_fsar.py`.
+1. Frozen CLIP encodes pre-text raw support/query frames.
+2. EC-SASE reads only those raw features.
+3. Each support shot independently receives its dataset-global class text and passes through the original `context2`; query matching features use the original query `context2` path.
+4. Support matching features are grouped as `[N,K,T,d]` without pre-OTAM shot averaging.
+5. `shotwise_frame_distance` builds `[Bq,N,K,T,T]` cosine distances.
+6. EC-MM adds a non-negative stage-mismatch penalty using support assignment `[N,K,T,S]`.
+7. The unchanged upstream `OTAM_cum_dist_v2` is called in both temporal directions for every shot; only resulting shot distances are averaged.
 
-Example commands, after setting dataset paths and installing the external CLIP weights:
-
-```bash
-python main.py --cfg configs/hmdb51/Metatrain_1shot.yaml
-python main.py --cfg configs/hmdb51/Metatest_1shot.yaml
-```
-
-### CLIP-FSAR EC-SASE/EC-MM patch
-
-- Completed CLIP-FSAR integration source: `tmp/clipfsar_remote_edit/models/base/few_shot.server_current.py`.
-- Destination in an upstream CLIP-FSAR checkout: `models/base/few_shot.py`.
-- CPU unit tests: `tmp/clipfsar_remote_edit/tests/test_ec_satm.py`.
-- HMDB51 A1-A4 configuration templates: `tmp/clipfsar_remote_edit/configs/frozen_main/hmdb51/`.
-- Normalized ordered-stage corpus: `tmp/clipfsar_remote_edit/corpus/normalized/hmdb51_ordered_stages.yml`.
-
-The patch is not a standalone copy of upstream CLIP-FSAR. To execute it, place the listed files into a compatible CLIP-FSAR checkout and provide that project's existing `runs/run.py`, backbone, registry, dataset and base-configuration files.
-
-## Configuration state
-
-Root TS-FSAR configurations are under `configs/{hmdb51,kinetics100,ssv2_full,ssv2_small,ucf101}/` and inherit `configs/base.yaml` through the project configuration loader.
-
-The corrected HMDB51 CLIP-FSAR ladder contains:
-
-- A1: fixed three-bin stage assignment with uniform Dirichlet weights; EC-MM disabled.
-- A2: soft stage assignment with positional prior and uniform reliability; EC-MM disabled.
-- A3: soft assignment with dynamic EC-SASE reliability; EC-MM disabled.
-- A4: EC-SASE plus additive EC-MM mismatch penalty; main prediction uses modulated OTAM logits.
-
-Each A1-A4 directory contains `smoke20`, `train5000_val1000`, and `test10000` templates. Repository-relative paths are used for code, corpus and outputs. Dataset files and checkpoints must be supplied locally.
-
-## Key directories
-
-- `datasets/`: root TS-FSAR dataset source code; raw videos are intentionally excluded.
-- `trainers/`: TS-FSAR model and task-level implementation.
-- `configs/`: TS-FSAR dataset configurations and split metadata.
-- `prompts/`: TS-FSAR class-level prompt JSON files.
-- `scripts/`: root TS-FSAR launch scripts.
-- `tmp/clipfsar_remote_edit/models/base/`: active CLIP-FSAR EC-SASE/EC-MM patch modules.
-- `tmp/clipfsar_remote_edit/tests/`: CPU unit tests for the corrected patch.
-- `tmp/clipfsar_remote_edit/configs/frozen_main/hmdb51/`: sanitized A1-A4 templates.
-
-## Baseline data flow
-
-In the official CLIP-FSAR path represented by the patch, the data flow is:
-
-1. The frozen CLIP visual encoder produces raw per-frame visual features.
-2. The frozen CLIP text encoder produces class-text and fixed ordered-stage anchors.
-3. EC-SASE consumes only raw, pre-class-text-modulation visual features.
-4. The official matching stream may pass query/support features through the Temporal Transformer (`context2`) and support class-text prototype modulation.
-5. Query-to-support frame cosine distances form a shot-wise `[Bq, N, K, T, T]` matrix.
-6. EC-MM adds a non-negative stage-mismatch penalty to real frame distances.
-7. The unchanged original OTAM dynamic program is applied in both temporal directions and averaged across shots.
-
-For the `frozen_clip_otam` control mode, matching features equal raw features. The root TS-FSAR runtime instead uses its own LSN and TS-DCM path in `trainers/`.
+The original prototype-OTAM path remains available only when shot-wise OTAM and EC-SASE/EC-MM are disabled.
 
 ## Implemented modules
 
-- `feature_views.py`: explicit raw-feature and matching-feature streams.
-- `support_views.py` and `datasets_base_ssv2_few_shot.py`: dual support-view sampling interfaces with deterministic evaluation offsets and fallback reporting.
-- `stage_corpus.py`: strict three-stage normalized corpus loader, fixed prompt construction, frozen stage anchors and averaged null anchor.
-- `ec_sase.py`: per-shot/per-view stage assignment, null stage, stage aggregation, stability/coverage/confidence/discriminativeness evidence, monotonic positive calibrator and Dirichlet shrinkage.
-- `shotwise_otam.py`: shot-wise cosine distance construction and wrapper around the unchanged OTAM function.
-- `ec_mm.py`: additive-only mismatch penalty gated by stage certainty and real-stage assignment confidence.
-- `few_shot.server_current.py`: integration into the CLIP-FSAR forward/loss path, optional semantic auxiliary loss (default weight `0.0`) and diagnostic outputs.
-- `test_ec_satm.py`: CPU tests for numerical identity when disabled, non-decreasing distances, uncertainty bounds, permutation behavior, null assignment, stability, discriminativeness and tensor validity.
+- `feature_views.py`: explicit raw/matching feature interface.
+- `stage_corpus.py`: strict normalized three-stage corpus loading, fixed prompt encoding and averaged fixed null anchors.
+- `ec_sase.py`: class-conditional support/query assignment, per-shot/per-view stage features, leave-one-candidate-out stability, coverage, confidence, episode-wide discriminativeness, positive monotonic evidence calibration, Dirichlet shrinkage and scaled semantic logits.
+- `ec_mm.py`: strict shot-wise `[Bq,N,K,T,T]` additive-only mismatch modulation.
+- `shotwise_otam.py`: shot-wise frame distances, unchanged-OTAM wrapper and mode-logit contract.
+- `support_views.py`: independent train sampling, deterministic evaluation offsets and fallback metadata.
+- `datasets_base_ssv2_few_shot.py`: upstream `Ssv2_few_shot` patch returning `support_set_view1`, `support_set_view2` and `support_view_metadata` from the same support video.
+- `tools/audit_stage_corpus.py`: read-only rule audit; it never rewrites corpus YAML.
 
-## Legacy and inactive code state
+No Task Aggregator, visual-pair MLP, Stage Transformer, prototype semantic modulation, legacy SASE/TAM inference path or semantic-logit inference fusion was added.
 
-The root TS-FSAR code does not directly call EC-SASE or EC-MM. Within the CLIP-FSAR integration source, older SASE/TAM/M1/SC-CPM definitions remain for compatibility with the historical upstream file, but the corrected A1-A4 templates explicitly disable legacy `SASE_ENABLE` and `TAM_ENABLE`. SC-CPM and old archived configurations are excluded from this snapshot.
+## Mode definitions
 
-`tmp/clipfsar_remote_edit/models/base/few_shot.py` is an older local snapshot and is deliberately ignored. The completed integration is `few_shot.server_current.py`.
+- `analysis_only`: base visual OTAM logits; semantic outputs are diagnostics only.
+- `semantic_only`: semantic logits are the main logits.
+- `matching_only`: modulated shot-wise OTAM logits are the main logits.
+- `full`: modulated shot-wise OTAM logits remain the inference logits; semantic CE is optional during training only.
 
-## Not implemented or not included
+`EC_SASE_SEMANTIC_AUX_WEIGHT` defaults to `0.0`. It is applied only in `full` mode and does not redefine inference logits.
 
-- No independent Task Aggregator, visual-pair MLP, prototype semantic modulation or complex Stage Transformer is part of the corrected route.
-- Semantic logits are not fused into inference logits; the optional auxiliary cross-entropy branch is disabled by default.
-- A complete standalone upstream CLIP-FSAR source tree is not duplicated in this workspace patch.
-- GPU training results for the corrected method are not included in this snapshot.
-- Datasets, raw videos, CLIP weights, checkpoints, environment directories and experiment outputs are not included.
+## HMDB51 experiment definitions
 
-## Validation commands
+- C0: official CLIP-FSAR prototype OTAM, EC-SASE/EC-MM off.
+- A0: corrected shot-wise CLIP-FSAR OTAM, EC-SASE/EC-MM off.
+- A1: hard three-bin assignment, uniform weights, semantic-only analysis.
+- A2: soft assignment plus position prior, uniform weights, semantic-only analysis.
+- A3: soft assignment, true dual view, dynamic evidence and Dirichlet shrinkage, semantic-only analysis.
+- A4: same shot-wise aggregation as A0 plus EC-SASE and EC-MM; `full` mode, no inference fusion.
 
-The patch unit tests can be run from a compatible environment with PyTorch and the patch modules importable:
+A1-A3 analyze the semantic branch and are not visual-OTAM incremental models. C0/A0 distinguish prototype-vs-shot aggregation; only A0/A4 isolate EC-SASE/EC-MM at a common aggregation policy.
+
+## Dataset dual-view verification
+
+The checked-in upstream dataset patch registers only `Ssv2_few_shot`. Its `__getitem__` requests view IDs 0 and 1 for the same selected video, returns both tensors, and records temporal indices and spatial-fallback metadata. Unit tests verify independent train sampling, deterministic evaluation offsets and fallback recording.
+
+This repository snapshot does not contain the complete upstream CLIP-FSAR dataset registry/config tree for HMDB51, UCF101, Kinetics100, SSv2 Small and SSv2 Full. Therefore actual dual-view delivery has not been verified for all five datasets. If a selected upstream dataset does not return view2, A3/A4 fail explicitly with `EC-SASE stability requires a genuinely sampled second support view.` No view1 copying or silent fallback remains.
+
+## Validation completed
+
+- CPU unit/integration suite: 36 tests passing.
+- Python syntax compilation: passed for all modified Python patch files.
+- Synthetic `[N=3,K=2,T=5,Bq=4,S=3]` raw-to-loss forward/backward: passed; EC-SASE evidence parameters and EC-MM lambda receive finite gradients.
+- HMDB51 corpus audit: 51 classes inspected; CSV and Markdown reports generated without changing YAML.
+- GPU smoke test: not run.
+- Real dataset dataloader/model construction/A0-A4 run: not run because this repository is not a complete upstream CLIP-FSAR checkout and contains neither datasets nor CLIP weights.
+
+Passing unit tests are not evidence of an accuracy improvement. No real training or benchmark accuracy was obtained.
+
+## Commands
 
 ```bash
 PYTHONPATH=tmp/clipfsar_remote_edit/models/base:tmp/clipfsar_remote_edit \
 python -m unittest tmp.clipfsar_remote_edit.tests.test_ec_satm
+
+python tmp/clipfsar_remote_edit/tools/audit_stage_corpus.py \
+  --corpus tmp/clipfsar_remote_edit/corpus/normalized/hmdb51_ordered_stages.yml \
+  --csv tmp/clipfsar_remote_edit/reports/hmdb51_stage_corpus_audit.csv \
+  --markdown tmp/clipfsar_remote_edit/reports/hmdb51_stage_corpus_audit.md
 ```
 
-No GPU training or long-running evaluation is required for this code-state validation.
+Datasets, videos, CLIP weights, checkpoints, environments and experiment outputs are intentionally not included.

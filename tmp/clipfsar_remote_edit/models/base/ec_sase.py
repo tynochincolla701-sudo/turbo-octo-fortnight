@@ -44,6 +44,8 @@ class ECSASE(nn.Module):
         position_prior_sigma: float = 0.35,
         assignment_temperature: float = 0.07,
         dirichlet_prior: float = 1.0,
+        semantic_scale: float = 8.0,
+        use_stability: bool = True,
         **unused_legacy_kwargs,
     ) -> None:
         super().__init__()
@@ -74,6 +76,13 @@ class ECSASE(nn.Module):
         self.margin_temperature = max(float(unused_legacy_kwargs.get("margin_temperature", 0.07)), 1e-4)
         self.dirichlet_prior = max(float(dirichlet_prior), 1e-6)
         self.dynamic_reliability = bool(unused_legacy_kwargs.get("dynamic_reliability", True))
+        self.semantic_scale = float(semantic_scale)
+        self.use_stability = bool(use_stability)
+        self.use_coverage = bool(unused_legacy_kwargs.get("use_coverage", True))
+        self.use_confidence = bool(unused_legacy_kwargs.get("use_confidence", True))
+        self.use_discriminativeness = bool(
+            unused_legacy_kwargs.get("use_discriminativeness", True)
+        )
         self.assignment_mode = str(unused_legacy_kwargs.get("assignment_mode", "soft")).lower()
         if self.assignment_mode not in {"soft", "hard"}:
             raise ValueError("assignment_mode must be 'soft' or 'hard'")
@@ -206,13 +215,23 @@ class ECSASE(nn.Module):
     ) -> Dict[str, torch.Tensor]:
         n_cls, n_shot, n_view, n_stage, dim = support_stage_features.shape
         candidates = support_stage_features.reshape(n_cls, n_shot * n_view, n_stage, dim)
-        stability_cos = torch.einsum("ncsd,nsd->ncs", candidates, class_stage_features.float())
-        stability_unit = ((stability_cos + 1.0) * 0.5).clamp(0.0, 1.0)
-        stability = _safe_weighted_mean(
-            stability_unit,
-            candidate_weights,
-            dim=1,
+        # Leave each candidate out of the center used to validate it.  A
+        # candidate therefore cannot make its own stability look better.
+        weighted_candidates = candidate_weights.unsqueeze(-1) * candidates
+        total_weighted = weighted_candidates.sum(dim=1, keepdim=True)
+        total_weight = candidate_weights.sum(dim=1, keepdim=True)
+        excluding_weight = total_weight - candidate_weights
+        excluding_sum = total_weighted - weighted_candidates
+        loo_center = F.normalize(
+            excluding_sum / excluding_weight.unsqueeze(-1).clamp_min(1e-6), dim=-1
         )
+        stability_cos = (candidates * loo_center).sum(dim=-1)
+        stability_unit = ((stability_cos + 1.0) * 0.5).clamp(0.0, 1.0)
+        valid_candidate = (candidate_weights > 1e-6) & (excluding_weight > 1e-6)
+        stability_weights = candidate_weights * valid_candidate.to(candidate_weights.dtype)
+        stability = _safe_weighted_mean(stability_unit, stability_weights, dim=1)
+        stability_available = stability_weights.sum(dim=1) > 1e-6
+        stability = torch.where(stability_available, stability, torch.zeros_like(stability))
         coverage = stage_mass.mean(dim=(1, 2)).clamp(0.0, 1.0)
         confidence = assignment_purity.mean(dim=(1, 2)).clamp(0.0, 1.0)
 
@@ -232,6 +251,7 @@ class ECSASE(nn.Module):
 
         components = {
             "stability": stability,
+            "stability_available": stability_available,
             "coverage": coverage,
             "confidence": confidence,
             "discriminativeness": discriminativeness,
@@ -240,22 +260,40 @@ class ECSASE(nn.Module):
             "discriminative_margin": margin,
         }
         for name, tensor in components.items():
-            _assert_finite(name, tensor)
+            if tensor.dtype != torch.bool:
+                _assert_finite(name, tensor)
         return components
+
+    def _enabled_evidence_names(self) -> list[str]:
+        enabled = []
+        if self.use_stability:
+            enabled.append("stability")
+        if self.use_coverage:
+            enabled.append("coverage")
+        if self.use_confidence:
+            enabled.append("confidence")
+        if self.use_discriminativeness:
+            enabled.append("discriminativeness")
+        if not enabled:
+            raise ValueError("EC-SASE requires at least one enabled evidence component")
+        return enabled
 
     def _calibrate_stage_evidence(
         self, evidence_components: Dict[str, torch.Tensor]
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        all_names = ["stability", "coverage", "confidence", "discriminativeness"]
+        enabled_names = self._enabled_evidence_names()
         component_stack = torch.stack(
-            [
-                evidence_components["stability"].clamp(0.0, 1.0),
-                evidence_components["coverage"].clamp(0.0, 1.0),
-                evidence_components["confidence"].clamp(0.0, 1.0),
-                evidence_components["discriminativeness"].clamp(0.0, 1.0),
-            ],
-            dim=-1,
+            [evidence_components[name].clamp(0.0, 1.0) for name in enabled_names], dim=-1
         )
-        positive_weights = F.softplus(self.evidence_weight_raw).to(component_stack)
+        enabled_indices = torch.tensor(
+            [all_names.index(name) for name in enabled_names],
+            device=self.evidence_weight_raw.device,
+            dtype=torch.long,
+        )
+        positive_weights = F.softplus(
+            self.evidence_weight_raw.index_select(0, enabled_indices)
+        ).to(component_stack)
         evidence_logit = self.evidence_bias.to(component_stack) + torch.einsum(
             "nsj,j->ns", component_stack, positive_weights
         )
@@ -298,16 +336,23 @@ class ECSASE(nn.Module):
             raise ValueError("support_raw_view1, query_raw, and episode_class_ids are required")
         if support_raw_view1.ndim == 3:
             support_raw_view1 = support_raw_view1.unsqueeze(1)
-        if support_raw_view2 is None:
-            support_raw_view2 = support_raw_view1
-        if support_raw_view2.ndim == 3:
-            support_raw_view2 = support_raw_view2.unsqueeze(1)
-        if support_raw_view1.shape != support_raw_view2.shape:
-            raise ValueError("support_raw_view1 and support_raw_view2 must have the same shape")
+        if support_raw_view2 is None and self.use_stability:
+            raise ValueError(
+                "EC-SASE stability requires a genuinely sampled second support view."
+            )
+        if support_raw_view2 is not None:
+            if support_raw_view2.ndim == 3:
+                support_raw_view2 = support_raw_view2.unsqueeze(1)
+            if support_raw_view1.shape != support_raw_view2.shape:
+                raise ValueError("support_raw_view1 and support_raw_view2 must have the same shape")
 
         stage_text = self._select_stage_text(episode_class_ids, support_raw_view1.device)
         support_assignment_v1 = self._assign_support(support_raw_view1, stage_text)
-        support_assignment_v2 = self._assign_support(support_raw_view2, stage_text)
+        support_assignment_v2 = (
+            self._assign_support(support_raw_view2, stage_text)
+            if support_raw_view2 is not None
+            else None
+        )
         query_assignment = self._assign_query(query_raw, stage_text.to(device=query_raw.device))
 
         support_real_v1 = support_assignment_v1[..., : self.num_stages]
@@ -315,12 +360,19 @@ class ECSASE(nn.Module):
         feat_v1, mass_v1, purity_v1 = self._stage_representations(
             support_raw_view1, support_assignment_v1
         )
-        feat_v2, mass_v2, purity_v2 = self._stage_representations(
-            support_raw_view2, support_assignment_v2
-        )
-        support_stage_features = torch.stack([feat_v1, feat_v2], dim=2)
-        stage_mass = torch.stack([mass_v1, mass_v2], dim=2)
-        assignment_purity = torch.stack([purity_v1, purity_v2], dim=2)
+        features_by_view = [feat_v1]
+        mass_by_view = [mass_v1]
+        purity_by_view = [purity_v1]
+        if support_raw_view2 is not None:
+            feat_v2, mass_v2, purity_v2 = self._stage_representations(
+                support_raw_view2, support_assignment_v2
+            )
+            features_by_view.append(feat_v2)
+            mass_by_view.append(mass_v2)
+            purity_by_view.append(purity_v2)
+        support_stage_features = torch.stack(features_by_view, dim=2)
+        stage_mass = torch.stack(mass_by_view, dim=2)
+        assignment_purity = torch.stack(purity_by_view, dim=2)
         class_stage_features, candidate_weights = self._aggregate_class_stage_features(
             support_stage_features, stage_mass, assignment_purity
         )
@@ -347,10 +399,20 @@ class ECSASE(nn.Module):
         semantic_stage_scores = torch.einsum(
             "bnsd,nsd->bns", query_stage_feature, stage_text.float()
         )
-        semantic_logits = torch.einsum("bns,ns->bn", semantic_stage_scores, stage_weights)
+        semantic_logits = self.semantic_scale * torch.einsum(
+            "bns,ns->bn", semantic_stage_scores, stage_weights
+        )
+        _assert_finite("semantic logits", semantic_logits)
+        stage_weight_entropy = -(
+            stage_weights.clamp_min(1e-8) * stage_weights.clamp_min(1e-8).log()
+        ).sum(dim=-1)
         diagnostics = {
             "support_null_probability_v1": support_assignment_v1[..., -1].detach().mean(),
-            "support_null_probability_v2": support_assignment_v2[..., -1].detach().mean(),
+            "support_null_probability_v2": (
+                support_assignment_v2[..., -1].detach().mean()
+                if support_assignment_v2 is not None
+                else support_assignment_v1.new_zeros(())
+            ),
             "query_null_probability": query_assignment[..., -1].detach().mean(),
             "stability_mean": evidence_components["stability"].detach().mean(dim=0),
             "coverage_mean": evidence_components["coverage"].detach().mean(dim=0),
@@ -361,6 +423,15 @@ class ECSASE(nn.Module):
             "stage_weights_mean": stage_weights.detach().mean(dim=0),
             "semantic_logit_mean": semantic_logits.detach().mean(),
             "semantic_logit_std": semantic_logits.detach().std(unbiased=False),
+            "semantic_logit_min": semantic_logits.detach().min(),
+            "semantic_logit_max": semantic_logits.detach().max(),
+            "stage_weight_entropy_mean": stage_weight_entropy.detach().mean(),
+            "stage_weight_min": stage_weights.detach().min(),
+            "stage_weight_max": stage_weights.detach().max(),
+            "stage_evidence_min": stage_evidence.detach().min(),
+            "stage_evidence_max": stage_evidence.detach().max(),
+            "stability_enabled": self.use_stability,
+            "num_support_views": support_stage_features.shape[2],
         }
         return {
             "stage_text_features": stage_text,

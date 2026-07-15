@@ -76,6 +76,7 @@ tmp/clipfsar_remote_edit/frozen_main/
 tmp/clipfsar_remote_edit/scripts/
 tmp/clipfsar_remote_edit/check_hmdb51_ecsatm_configs.py
 tmp/clipfsar_remote_edit/*.md
+!tmp/clipfsar_remote_edit/FIX_REPORT.md
 
 # This is an older local snapshot; server_current is the completed integration.
 tmp/clipfsar_remote_edit/models/base/few_shot.py

@@ -1,5 +1,6 @@
 import os
 import random
+import numpy as np
 import torch
 import torch.utils.data
 import torch.utils.dlpack as dlpack
