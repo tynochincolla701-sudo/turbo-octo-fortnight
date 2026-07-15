@@ -1,0 +1,98 @@
+# Python
+**/__pycache__/
+*.py[cod]
+*.so
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Environments and local secrets
+.venv/
+venv/
+env/
+.env
+*.env
+
+# IDE and local agent state
+.idea/
+.vscode/
+.agents/
+.codex/
+.codex_remote/
+
+# Dataset payloads (keep datasets/*.py source files tracked)
+data/
+dataset/
+datasets/raw/
+datasets/videos/
+datasets/cache/
+datasets/hmdb51/
+datasets/kinetics100/
+datasets/ssv2/
+datasets/ucf101/
+videos/
+
+# Model weights
+*.pt
+*.pth
+*.ckpt
+*.bin
+*.safetensors
+checkpoints/
+weights/
+model/
+
+# Experiment outputs
+runs/
+output/
+outputs/
+logs/
+results/
+wandb/
+tensorboard/
+
+# Large and temporary files
+*.zip
+*.tar
+*.tar.gz
+*.7z
+*.tmp
+*.log
+
+# Nested repositories
+**/.git/
+
+# Private operational handoffs (contain local server/account paths)
+HANDOFF_*.md
+HANDOVER_*.md
+
+# Keep only the active CLIP-FSAR EC-SASE/EC-MM staging patch under tmp.
+tmp/*
+!tmp/clipfsar_remote_edit/
+!tmp/clipfsar_remote_edit/**
+tmp/clipfsar_remote_edit/archive/
+tmp/clipfsar_remote_edit/configs/hmdb51/
+tmp/clipfsar_remote_edit/frozen_main/
+tmp/clipfsar_remote_edit/scripts/
+tmp/clipfsar_remote_edit/check_hmdb51_ecsatm_configs.py
+tmp/clipfsar_remote_edit/*.md
+
+# This is an older local snapshot; server_current is the completed integration.
+tmp/clipfsar_remote_edit/models/base/few_shot.py
+
+# Re-apply universal safety exclusions after the tmp allow-list above.
+**/__pycache__/
+*.py[cod]
+*.pt
+*.pth
+*.ckpt
+*.bin
+*.safetensors
+*.zip
+*.tar
+*.tar.gz
+*.7z
+*.tmp
+*.log
+.env
+*.env
